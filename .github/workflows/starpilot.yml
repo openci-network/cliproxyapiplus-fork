@@ -1,0 +1,229 @@
+name: retest starpilot
+'on':
+  push:
+    branches:
+    - check/past685
+concurrency:
+  group: tests-ci-run-${{ inputs.run_number }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.run_id || github.head_ref || github.ref }}-${{ github.workflow }}-${{ github.event_name }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CI: 1
+  PYTHONPATH: ${{ github.workspace }}
+jobs:
+  build_host:
+    name: build host
+    runs-on: openci-4vcpu
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: jc01rho-dev/StarPilot
+        ref: cf9193628c2873b2edc8fce5a96747e8803a448d
+    - run: ./tools/op.sh setup
+    - name: Restore the latest native build cache
+      uses: actions/cache/restore@v4
+      with:
+        path: /tmp/scons_cache
+        key: scons-host-x64-${{ github.sha }}
+        restore-keys: scons-host-x64-
+    - name: Build openpilot once for every host test job
+      run: scons
+    - name: Share the native build cache with host test jobs
+      uses: actions/cache/save@v4
+      with:
+        path: /tmp/scons_cache
+        key: scons-host-x64-${{ github.sha }}
+  source_integrity:
+    name: source integrity
+    runs-on: openci-4vcpu
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: jc01rho-dev/StarPilot
+        ref: cf9193628c2873b2edc8fce5a96747e8803a448d
+    - name: Validate published device build receipt
+      if: (github.event_name == 'push' && (github.ref == 'refs/heads/Dom' || github.ref == 'refs/heads/StarPilot' || github.ref == 'refs/heads/stable' || github.ref == 'refs/heads/dev')) || (github.event_name == 'pull_request' && github.base_ref == 'stable') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/testing')
+      run: python3 tools/ci/check_prebuilt_receipt.py --revision HEAD
+    - name: Check shipped device runtime dependencies
+      run: 'python3 -m unittest tools.laptop_device_build.tests.test_runtime_dependencies -v
+
+        python3 -c ''from pathlib import Path; assert b"starting pandad (comma hardware)" in Path("openpilot/selfdrive/pandad/pandad").read_bytes(), "Shipped pandad must use the comma hardware build profile"''
+
+        python3 -c ''from pathlib import Path; paths = ("openpilot/system/camerad/camerad", "msgq_repo/msgq/visionipc/_visionipc.so", "openpilot/system/loggerd/encoderd", "openpilot/tools/replay/replay"); assert all(b"/dev/ion\0" in Path(p).read_bytes() for p in paths), "Shipped camera buffers must use ION"''
+
+        '
+    - name: Test one-shot branch migration
+      run: python3 -m unittest discover -s scripts/tests -v
+    - name: Validate tracked dependencies
+      run: python3 tools/vendor/check.py --revision HEAD
+    - run: ./tools/op.sh setup
+      id: setup
+    - name: Build native dependencies for packaging tests
+      id: build
+      run: scons -j2 openpilot/common/libparams_c.so msgq_repo/msgq/_ipc.so
+    - name: Test dependency tools
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: python3 -m unittest discover -s tools/vendor/tests -v
+    - name: Test release packaging
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: python3 -m pytest -q tools/release/tests
+    - name: Test CI tools
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: python3 -m unittest discover -s tools/ci/tests -v
+    - name: Test authenticated monitoring release artifacts
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: python3 -m pytest -q tools/ci/tests/test_stock_monitoring_release.py
+    - name: Test updater
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: python3 -m unittest discover -s openpilot/system/updated/tests -v
+    - name: Check setup and release shell syntax
+      if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+      run: "for script in tools/op.sh tools/release/*.sh openpilot/selfdrive/test/setup_device_ci.sh; do\n  bash -n \"$script\"\ndone\n"
+  static_analysis:
+    name: static analysis
+    runs-on: openci-4vcpu
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: jc01rho-dev/StarPilot
+        ref: cf9193628c2873b2edc8fce5a96747e8803a448d
+    - run: ./tools/op.sh setup
+    - name: Static analysis
+      timeout-minutes: 1
+      run: scripts/lint/lint.sh
+  unit_tests:
+    name: unit tests
+    needs: build_host
+    runs-on: openci-4vcpu
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: jc01rho-dev/StarPilot
+        ref: cf9193628c2873b2edc8fce5a96747e8803a448d
+    - name: Provide JavaScript runtime for Galaxy contract tests
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - name: Provide pinned map provider toolchain
+      uses: actions/setup-go@v7
+      with:
+        go-version: 1.25.1
+        cache-dependency-path: mapd_repo/go.sum
+    - name: Fetch pinned map provider dependencies
+      working-directory: mapd_repo
+      env:
+        GOTOOLCHAIN: local
+      run: go mod download
+    - run: ./tools/op.sh setup
+      id: setup
+    - name: Restore the shared native build
+      uses: actions/cache/restore@v4
+      with:
+        path: /tmp/scons_cache
+        key: scons-host-x64-${{ github.sha }}
+    - name: Build openpilot
+      id: build
+      run: scons
+    - name: Provide H.264 encoder for Android Auto integration tests
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: 'uv pip install --python .venv/bin/python --only-binary av av==19.0.1
+
+        .venv/bin/python -c "import av; assert ''libx264'' in av.codecs_available"
+
+        '
+    - name: Provide pinned OpenCV DNN for vision contract tests
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: 'uv pip install --python .venv/bin/python --no-deps --only-binary :all: opencv-python-headless==4.11.0.86
+
+        .venv/bin/python -c "import cv2; assert cv2.__version__ == ''4.11.0''; assert callable(cv2.dnn.readNetFromONNX); assert callable(cv2.dnn.NMSBoxes)"
+
+        '
+    - name: Run unit tests
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: ${{ contains(runner.name, 'nsc') && 2 || 20 }}
+      env:
+        RAYLIB_BACKEND: headless
+        STARPILOT_TEST_DIAGNOSTICS: ci-results/host-test-diagnostics/unittest
+      run: tools/op.sh test --jobs 2 --json-output unit-test-results.json
+    - name: Test GM vehicle configurations and CAN behavior
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      run: tools/op.sh test opendbc_repo/opendbc/car/gm/tests --json-output gm-test-results.json
+    - name: Test shared GM discovery, routing, and manual overrides
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 2
+      run: .venv/bin/python -m pytest -q --import-mode=importlib opendbc_repo/opendbc/car/gm/tests/test_shared_discovery.py opendbc_repo/opendbc/car/gm/tests/test_automatic_discovery.py opendbc_repo/opendbc/car/gm/tests/test_bolt_vin_discovery.py --junitxml=gm-discovery-results.xml
+    - name: Test native independent-axis protocol
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: 'openpilot/selfdrive/pandad/tests/test_panda_usb
+
+        openpilot/selfdrive/pandad/tests/test_pandad_canprotocol
+
+        openpilot/selfdrive/pandad/tests/test_aol_protocol
+
+        openpilot/selfdrive/pandad/tests/test_aol_wire
+
+        openpilot/selfdrive/pandad/tests/test_panda_faults
+
+        openpilot/selfdrive/pandad/tests/test_producer_timing
+
+        openpilot/selfdrive/pandad/tests/test_producer_sink
+
+        '
+    - name: Test map provider to host messaging
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      working-directory: mapd_repo
+      timeout-minutes: 5
+      env:
+        GOTOOLCHAIN: local
+        STARPILOT_SHADOW_IPC_REQUIRED: '1'
+        STARPILOT_SHADOW_EXEC_REQUIRED: '1'
+        STARPILOT_PYTHON: ${{ github.workspace }}/.venv/bin/python
+      run: go test -mod=readonly -race -run '^Test(MsgqNativeLayout|Shadow(GoPythonIPC|ExecutableHostGpsIPC))$' -count=1 -v
+    - name: Save complete unit test results
+      if: ${{ always() && (hashFiles('unit-test-results.json') != '' || hashFiles('gm-test-results.json') != '' || hashFiles('gm-discovery-results.xml') != '' || hashFiles('ci-results/host-test-diagnostics/**') != '') }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: unit-test-results
+        path: 'unit-test-results.json
+
+          gm-test-results.json
+
+          gm-discovery-results.xml
+
+          ci-results/host-test-diagnostics/
+
+          '
+        if-no-files-found: error
+  map_provider:
+    name: map provider
+    runs-on: openci-4vcpu
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: jc01rho-dev/StarPilot
+        ref: cf9193628c2873b2edc8fce5a96747e8803a448d
+    - uses: actions/setup-go@v7
+      with:
+        go-version: 1.25.1
+        cache-dependency-path: mapd_repo/go.sum
+    - name: Install native build dependencies
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config zlib1g-dev
+    - name: Test and build pinned map provider
+      run: python3 tools/ci/run_map_tests.py --output ci-results/map-provider
+    - name: Save test and build evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: map-provider
+        path: ci-results/map-provider/
+        if-no-files-found: error

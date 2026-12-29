@@ -1,0 +1,29 @@
+name: retest cliproxy
+'on':
+  push:
+    branches:
+    - check/past685
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: openci-4vcpu
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        repository: jc01rho/CLIProxyAPIPlus
+        ref: 74b698de008c002f40c040b9b2a30dc34f78c2df
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Refresh models catalog
+      run: bash .github/scripts/refresh-model-catalogs.sh
+    - name: Build
+      run: 'go build -o test-output ./cmd/server
+
+        rm -f test-output
+
+        '

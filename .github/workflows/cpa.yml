@@ -1,0 +1,83 @@
+name: retest cpa
+'on':
+  push:
+    branches:
+    - check/past685
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    runs-on: openci-4vcpu
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runs-on:
+        - ubuntu-24.04
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+      with:
+        repository: jc01rho/cpa-usage-keeper
+        ref: d7df78c0fffde165fdcad7498172e2bdfe1420f1
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        check-latest: true
+        cache: true
+    - name: Set up MSYS2
+      if: ${{ runner.os == 'Windows' }}
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        update: false
+        cache: true
+        path-type: inherit
+        install: mingw-w64-ucrt-x86_64-gcc
+    - name: Create dummy dist directory
+      if: ${{ runner.os != 'Windows' }}
+      run: mkdir -p web/dist && touch web/dist/.gitkeep
+    - name: Create dummy dist directory
+      if: ${{ runner.os == 'Windows' }}
+      shell: msys2 {0}
+      run: mkdir -p web/dist && touch web/dist/.gitkeep
+    - name: Run backend tests
+      if: ${{ runner.os != 'Windows' }}
+      run: go test ./cmd/... ./internal/...
+    - name: Run backend tests
+      if: ${{ runner.os == 'Windows' }}
+      shell: msys2 {0}
+      run: go test ./cmd/... ./internal/...
+  frontend:
+    runs-on: openci-4vcpu
+    timeout-minutes: 15
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+      with:
+        repository: jc01rho/cpa-usage-keeper
+        ref: d7df78c0fffde165fdcad7498172e2bdfe1420f1
+    - name: Set up Node.js
+      uses: actions/setup-node@v6
+      with:
+        node-version: '24'
+        check-latest: true
+        cache: npm
+        cache-dependency-path: web/package-lock.json
+    - name: Install frontend dependencies
+      run: npm --prefix ./web ci
+    - name: Run frontend tests
+      run: npm --prefix ./web run test
+    - name: Run frontend lint
+      run: npm --prefix ./web run lint
+    - name: Run frontend typecheck
+      run: npm --prefix ./web run typecheck
+    - name: Build frontend
+      run: npm --prefix ./web run build
+    - name: Check static demo
+      run: "python3 -m unittest discover -s scripts/demo/test -p '*_test.py'\nfor zone in Asia/Shanghai America/Los_Angeles; do\n  TZ=\"$zone\" npm --prefix ./web run test -- src/demo/test\ndone\nnpm --prefix ./web run build:demo\npython3 scripts/demo/check.py --production web/dist --demo web/dist-demo\n"
