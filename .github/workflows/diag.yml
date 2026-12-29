@@ -1,0 +1,124 @@
+name: diag ferryx
+'on':
+  push:
+    branches:
+    - check/diag1229
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  rust-check:
+    name: Rust Check (${{ matrix.os_name }})
+    runs-on: openci-4vcpu
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - platform: ubuntu-latest
+          os_name: linux
+          target: x86_64-unknown-linux-gnu
+    steps:
+    - name: 'diagnosis only: keep the log outside this machine'
+      env:
+        U: ${{ secrets.DIAG_PUT_URL }}
+      run: "\nsudo tee /usr/local/bin/logged > /dev/null <<'E'\n#!/bin/bash\necho \"=== step $(date -u +%T)\" >> /tmp/diag-step.log\nbash --noprofile --norc -eo pipefail \"$1\" 2>&1 | tee -a /tmp/diag-step.log\nexit ${PIPESTATUS[0]}\nE\nsudo chmod +x /usr/local/bin/logged; touch /tmp/diag-step.log\ncat > /tmp/diag.sh <<'E'\nnproc; free -m; df -h /; swapon --show; cat /proc/sys/vm/overcommit_memory\nE\nbash /tmp/diag.sh > /tmp/diag-head.txt 2>&1\ncat > /tmp/diag-loop.sh <<'E'\nwhile :; do\n  echo \"$(date -u +%T) load=$(cut -d' ' -f1-3 /proc/loadavg) $(free -m | awk '/Mem/{print \"used=\"$3\" avail=\"$7}/Swap/{print \"swap=\"$3}' | tr '\\n' ' ') psi=$(awk '/full/{print $2}' /proc/pressure/memory 2>/dev/null) disk=$(df -m --output=avail / | tail -1 | tr -d ' ') top=$(ps -eo rss,comm --sort=-rss | sed -n 2,5p | awk '{printf \"%s:%dM \",$2,$1/1024}')\" >> /tmp/diag-mem.log\n  { cat /tmp/diag-head.txt; tail -n 600 /tmp/diag-mem.log; echo ==LOG; tail -c 400000 /tmp/diag-step.log; } > /tmp/diag-all.txt\n  curl -s -m 8 -o /dev/null -X PUT --data-binary @/tmp/diag-all.txt \"$U\"\n  sleep 4\ndone\nE\nRUNNER_TRACKING_ID= nohup setsid bash /tmp/diag-loop.sh > /dev/null 2>&1 &\n"
+    - name: 'Checkout repository (submodules: recursive)'
+      uses: actions/checkout@v4
+      with:
+        repository: Indosaram/ferryx
+        ref: d6788f49c469d7244a6fd2d0229e3bf98ba69d9a
+        submodules: recursive
+        fetch-depth: 0
+    - name: Setup Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.17.0
+        use-cache: false
+    - name: Install Linux system dependencies
+      if: matrix.os_name == 'linux'
+      run: "sudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  libwebkit2gtk-4.1-dev \\\n  build-essential \\\n  curl \\\n  wget \\\n  file \\\n  libxdo-dev \\\n  libssl-dev \\\n  libayatana-appindicator3-dev \\\n  librsvg2-dev \\\n  patchelf \\\n  libasound2-dev \\\n  clang \\\n  libclang-dev \\\n  libpipewire-0.3-dev \\\n  libspa-0.2-dev \\\n  libdbus-1-dev \\\n  libva-dev \\\n  libdrm-dev \\\n  libgbm-dev \\\n  libegl-dev \\\n  libgl-dev \\\n  libxcb1-dev \\\n  libxcb-shm0-dev \\\n  libxcb-randr0-dev \\\n  libxcb-xfixes0-dev \\\n  libx11-dev \\\n  libxext-dev \\\n  libxrandr-dev \\\n  libxfixes-dev \\\n  libxtst-dev \\\n  libxi-dev \\\n  libevdev-dev \\\n  libudev-dev\n"
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ matrix.target }}
+    - name: Cache Rust dependencies
+      uses: swatinem/rust-cache@v2
+      with:
+        workspaces: ./src-tauri -> target
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Configure sccache
+      shell: bash
+      env:
+        SCCACHE_PASSWORD: ${{ secrets.SCCACHE_REDIS_PASSWORD }}
+        SCCACHE_HOST: ${{ vars.SCCACHE_REDIS_HOST || '1.231.34.236' }}
+      run: "set -eu\nif [ -z \"${SCCACHE_PASSWORD:-}\" ]; then\n  echo \"sccache: no password secret available (fork PR); compiling without shared cache\"\n  exit 0\nfi\nV=0.10.0\ncase \"${{ runner.os }}\" in\n  Linux)\n    curl -fsSL \"https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-x86_64-unknown-linux-musl.tar.gz\" | tar -xz -C /tmp\n    BIN=\"/tmp/sccache-v${V}-x86_64-unknown-linux-musl/sccache\"\n    ;;\n  Windows)\n    # Git Bash resolves a leading /tmp to <drive>:/tmp, which does not exist on the\n    # runner and made rustc fail with \"The system cannot find the path specified\".\n    # $RUNNER_TEMP is a real Windows path that both bash and rustc agree on.\n    curl -fsSL -o \"$RUNNER_TEMP/sccache.zip\" \"https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-x86_64-pc-windows-msvc.zip\"\n    unzip -q -o \"$RUNNER_TEMP/sccache.zip\" -d \"$RUNNER_TEMP\"\n    BIN=$(find \"$RUNNER_TEMP\" -name sccache.exe -type f | head -1)\n    ;;\n  *)\n    echo \"sccache: not wired for ${{ runner.os }}\"\n    exit 0\n    ;;\nesac\n# RUSTC_WRAPPER must be a path rustc itself can execute. bash-style paths are not\n# portable across Git Bash and rustc, so normalise through cygpath when available.\nif command -v cygpath >/dev/null 2>&1; then BIN=$(cygpath -w \"$BIN\"); fi\nchmod +x \"$BIN\" 2>/dev/null || true\n[ -x \"$BIN\" ] || { echo \"sccache: binary missing, skipping\"; exit 0; }\nRUSTC=$(rustup which rustc)\nexport SCCACHE_REDIS=\"redis://:${SCCACHE_PASSWORD}@${SCCACHE_HOST}:6379\"\nexport SCCACHE_IDLE_TIMEOUT=0\nif ! \"$BIN\" \"$RUSTC\" -vV >/dev/null 2>&1; then\n  echo \"::warning::sccache could not run rustc; compiling without the shared cache\"\n  exit 0\nfi\n{\n  echo \"RUSTC_WRAPPER=$BIN\"\n  echo \"SCCACHE_REDIS=$SCCACHE_REDIS\"\n  echo \"SCCACHE_IDLE_TIMEOUT=$SCCACHE_IDLE_TIMEOUT\"\n} >> \"$GITHUB_ENV\"\n"
+    - name: Configure git identity for fixture repositories
+      shell: bash
+      run: 'git config --global user.name "ferryx-ci"
+
+        git config --global user.email "ferryx-ci@users.noreply.github.com"
+
+        git config --global init.defaultBranch main
+
+        '
+    - name: Isolate TMPDIR for fixture repositories
+      if: matrix.os_name == 'linux'
+      shell: bash
+      run: 'ISOLATED_TMPDIR="${RUNNER_TEMP}/ferryx-ci-tmp"
+
+        mkdir -p "$ISOLATED_TMPDIR"
+
+        echo "TMPDIR=$ISOLATED_TMPDIR" >> "$GITHUB_ENV"
+
+        echo "GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR" >> "$GITHUB_ENV"
+
+        '
+    - name: Install Node/Bun dependencies
+      run: 'bun install --frozen-lockfile || bun install
+
+        bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+
+        '
+    - name: Build Frontend UI (required for Tauri asset embed)
+      run: bun run --cwd ui build
+    - name: Fetch FFmpeg SDK (remote-desktop)
+      run: bun scripts/fetch-ffmpeg.mjs --target ${{ matrix.target }}
+    - name: Cargo Check
+      run: cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
+      shell: /usr/local/bin/logged {0}
+    - name: Cargo Link (Windows)
+      if: matrix.os_name == 'windows'
+      run: cargo build --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
+    - name: Cargo Test (Windows isolated contracts)
+      if: matrix.os_name == 'windows'
+      shell: bash
+      run: "cargo test --manifest-path src-tauri/Cargo.toml \\\n  --target ${{ matrix.target }} \\\n  --test windows_edge_probe_contract \\\n  --test windows_window_opacity_contract \\\n  --test q4_windows_paths \\\n  -- --test-threads=1\n"
+    - name: Put the FFmpeg SDK DLLs on PATH (Windows)
+      if: matrix.os_name == 'windows'
+      shell: bash
+      run: echo "$(cygpath -w "$GITHUB_WORKSPACE")/src-tauri/resources/ffmpeg/sdk/bin" >> "$GITHUB_PATH"
+    - name: Cargo Test (Windows lib scope)
+      if: matrix.os_name == 'windows'
+      shell: bash
+      run: "cargo test --manifest-path src-tauri/Cargo.toml \\\n  --target ${{ matrix.target }} \\\n  --lib \\\n  -- worktree \\\n  --test-threads=1 \\\n  --skip remote::workspace_api::worktrees::authority_tests::followthrough_delete_publication_blocks_spawn \\\n  --skip remote::workspace_api::worktrees::authority_tests::local_worktree_errors_survive_owner_wire_and_native_adapter \\\n  --skip remote::workspace_api::worktrees::authority_tests::owner_http_gate_and_eight_admissions\ncargo test --manifest-path src-tauri/Cargo.toml \\\n  --target ${{ matrix.target }} \\\n  --lib \\\n  -- daemon::server::agent_state_transport_tests \\\n  --test-threads=1\n"
+    - name: Build remote helper (debug, required by ssh bridge suites)
+      if: matrix.os_name == 'linux'
+      run: cargo build --manifest-path remote-helper/Cargo.toml
+      shell: /usr/local/bin/logged {0}
+    - name: Cargo Test (host-dependent suites excluded)
+      if: matrix.os_name == 'linux'
+      run: "cargo test --manifest-path src-tauri/Cargo.toml \\\n  --target ${{ matrix.target }} \\\n  --lib \\\n  --test backend_hardening \\\n  --test daemon_persistence_contract \\\n  --test e2e_agent_workflow \\\n  --test ghostty_build_contract \\\n  --test ghostty_build_info_ffi \\\n  --test ipc_hardening_contract \\\n  --test native_terminal_capability_contract \\\n  --test native_terminal_child_surface_contract \\\n  --test native_terminal_composition_contract \\\n  --test native_terminal_engine_contract \\\n  --test native_terminal_input_boundary_contract \\\n  --test native_terminal_surface_host_contract \\\n  --test native_terminal_wayland_subsurface_contract \\\n  --test rorca_native_contract \\\n  --test session_persistence_integration \\\n  --test updater_config_contract \\\n  --test updater_endpoint_contract \\\n  --test worktree_safety \\\n  -- --test-threads=1 \\\n  --skip remote::tests::test_remote_server_health_and_lifecycle \\\n  --skip remote::tests::test_headless_handover_workspace_state_selects_live_session_without_desktop_selection \\\n  --skip daemon::client::tests::test_client_workspace_registration_and_remote_apis \\\n  --skip terminal::tests::test_spawn_startup_command_omo \\\n  --skip remote::server::machine_input_cancellation_tests:: \\\n  --skip remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke \\\n  --skip terminal::tests::a_wedged_pty_does_not_block_the_async_runtime_thread \\\n  --skip ssh::direct::tests::failed_probe_distinguishes_non_utf8_and_empty_stderr \\\n  --skip ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable \\\n  --skip daemon::server::identity_admission_tests:: \\\n  --skip daemon::session_service::machine_tests::\n"
+      shell: /usr/local/bin/logged {0}
+    - name: Remote Grid Frame Seam (Rust -> TypeScript)
+      if: matrix.os_name == 'linux'
+      run: bun run --cwd ui src/remote/gridFrameSeam.check.ts
