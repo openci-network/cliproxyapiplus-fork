@@ -1,8 +1,8 @@
-name: diag ferryx
+name: diag ferryx swap
 'on':
   push:
     branches:
-    - check/diag1229
+    - check/diag1229-swap
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -24,6 +24,18 @@ jobs:
           os_name: linux
           target: x86_64-unknown-linux-gnu
     steps:
+    - name: 'diagnosis only: 4 GB of swap on the job disk'
+      run: 'set -x
+
+        findmnt -no SOURCE,FSTYPE,OPTIONS -T "$RUNNER_TEMP"; D=$(docker info --format ''{{.DockerRootDir}}''); echo "docker root $D"
+
+        F=$RUNNER_TEMP/swapfile
+
+        sudo fallocate -l 4G "$F" && sudo chmod 600 "$F" && sudo mkswap "$F" && sudo swapon "$F" && swapon --show || { sudo rm -f "$F"; echo "SWAP 실패"; exit 1; }
+
+        free -m; cat /proc/sys/vm/swappiness
+
+        '
     - name: 'diagnosis only: keep the log outside this machine'
       env:
         U: ${{ secrets.DIAG_PUT_URL }}
@@ -122,3 +134,6 @@ jobs:
     - name: Remote Grid Frame Seam (Rust -> TypeScript)
       if: matrix.os_name == 'linux'
       run: bun run --cwd ui src/remote/gridFrameSeam.check.ts
+    - name: disk use
+      if: always()
+      run: df -h / ; sudo du -xsh "$GITHUB_WORKSPACE" "$RUNNER_TEMP" ~/.cargo ~/.rustup src-tauri/target target 2>/dev/null || true
